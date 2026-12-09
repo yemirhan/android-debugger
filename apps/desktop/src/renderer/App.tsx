@@ -155,7 +155,7 @@ function AppContent() {
 
     let cancelled = false;
     window.electronAPI
-      .getPackages(deviceId, true)
+      .getPackages(deviceId, false)
       .then((packages) => {
         if (!cancelled && packages.includes(remembered)) setPackageName((current) => current || remembered);
       })

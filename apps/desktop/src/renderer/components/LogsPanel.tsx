@@ -510,7 +510,7 @@ function renderEmptyState({
         <EmptyState
           icon={<LogsIconLarge />}
           title="Choose an app to see its logs"
-          description="App mode shows everything one app logs, including native code. Pick a debuggable app in the toolbar, or switch to Device to see every line."
+          description="App mode shows everything one app logs, including native code. Pick an app in the toolbar, or switch to Device to see every line."
           action={{ label: 'Show device logs', onClick: () => logStore.setMode('device') }}
         />
       );

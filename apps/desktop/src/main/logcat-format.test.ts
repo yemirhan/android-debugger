@@ -3,6 +3,10 @@ import test from 'node:test';
 import {
   Batcher,
   LineSplitter,
+  LogLineMerger,
+  MAX_MERGED_LOG_LINES,
+  stripAnsi,
+  type LogLine,
   TailBuffer,
   buildHistoryArgs,
   buildSdkStreamArgs,
@@ -151,4 +155,54 @@ test('streams resume after a short gap but start at "now" after a long one', () 
   // Device time unknown: keep resuming rather than replaying the whole buffer.
   assert.deepEqual(chooseStreamStart(1000, null), { since: '1.001', sinceEpochMs: 1001 });
   assert.deepEqual(chooseStreamStart(undefined, null), { since: null, sinceEpochMs: undefined });
+});
+
+test('LogLineMerger joins lines that share a header', () => {
+  const make = (message: string, extra: Partial<LogLine> = {}): LogLine => ({
+    id: message,
+    timestamp: '2026-12-09 17:28:40.009',
+    epochMs: 1,
+    level: 'I',
+    tag: 'ReactNativeJS',
+    pid: 10,
+    tid: 11,
+    message,
+    ...extra,
+  });
+  const merger = new LogLineMerger();
+  const out: LogLine[] = [];
+  const feed = (line: LogLine) => {
+    const done = merger.push(line);
+    if (done) out.push(done);
+  };
+  feed(make('{ handlers:'));
+  feed(make('   [ { fulfilled: [Function],'));
+  feed(make('       runWhen: null } ] }'));
+  feed(make('next', { timestamp: '2026-12-09 17:28:40.015' }));
+  feed(make('other tag', { timestamp: '2026-12-09 17:28:40.015', tag: 'ReactNative' }));
+  const last = merger.flush();
+  if (last) out.push(last);
+
+  assert.deepEqual(
+    out.map((line) => line.message),
+    ['{ handlers:\n   [ { fulfilled: [Function],\n       runWhen: null } ] }', 'next', 'other tag']
+  );
+  assert.equal(out[0].id, '{ handlers:');
+  assert.equal(merger.flush(), null);
+});
+
+test('LogLineMerger splits very long runs', () => {
+  const merger = new LogLineMerger();
+  let emitted = 0;
+  for (let i = 0; i < MAX_MERGED_LOG_LINES + 1; i++) {
+    if (merger.push({ id: String(i), timestamp: 't', epochMs: 0, level: 'I', tag: 'T', message: 'x' })) emitted++;
+  }
+  assert.equal(emitted, 1);
+  assert.equal(merger.flush()?.message, 'x');
+});
+
+test('stripAnsi removes real and stringified colour codes', () => {
+  assert.equal(stripAnsi('\x1b[36m\x1b[1mINFO\x1b[0m done'), 'INFO done');
+  assert.equal(stripAnsi("'\\u001b[2m17:28:40\\u001b[0m \\u001b[36m[request]\\u001b[0m', 'GET'"), "'17:28:40 [request]', 'GET'");
+  assert.equal(stripAnsi('items[0] = 1'), 'items[0] = 1');
 });

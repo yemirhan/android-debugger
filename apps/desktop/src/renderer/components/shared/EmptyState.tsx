@@ -65,7 +65,7 @@ export function NoPackageState({ feature = 'monitoring' }: NoPackageStateProps) 
         </svg>
       }
       title="Choose an app first"
-      description={`Pick a debuggable app in the toolbar to start ${feature}.`}
+      description={`Pick an app in the toolbar to start ${feature}.`}
     />
   );
 }

@@ -975,6 +975,10 @@ function setupIpcHandlers(): void {
   });
 
   // App management handlers
+  ipcMain.handle('adb:list-apps', async (_, deviceId: string) => {
+    return adbService.listApps(deviceId);
+  });
+
   ipcMain.handle('adb:get-packages', async (_, deviceId: string, debuggableOnly?: boolean) => {
     return adbService.getPackages(deviceId, debuggableOnly);
   });

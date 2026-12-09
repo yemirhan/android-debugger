@@ -1,8 +1,16 @@
-import React, { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { firstIndexAfter, shortTime, type LogRow } from '../../lib/log-filter';
+import { countWrappedRows, wrapMessage } from '../../lib/log-wrap';
 
-/** Fixed row height keeps windowing trivial; the full text lives in the detail pane. */
+/** Height of one text line. An entry is as tall as the lines it shows. */
 export const LOG_ROW_HEIGHT = 22;
+/** Taller entries are cut here in the list; the detail pane has the full text. */
+const MAX_ENTRY_ROWS = 40;
+/** Message width in characters until the list has been measured. */
+const DEFAULT_COLUMNS = 100;
+const MIN_COLUMNS = 20;
+const RULER_TEXT = '0'.repeat(50);
+
 const OVERSCAN = 16;
 /** Distance from the bottom (px) that still counts as "at the latest line". */
 const BOTTOM_SLACK = 4;
@@ -18,6 +26,33 @@ const memory = {
   /** Seq of the newest row when the user stopped following. */
   seenSeq: -1,
 };
+
+const rowCounts = new WeakMap<LogRow, { columns: number; count: number }>();
+
+/** Display rows an entry's message takes when wrapped to `columns`. */
+function wrappedRows(row: LogRow, columns: number): number {
+  const cached = rowCounts.get(row);
+  if (cached && cached.columns === columns) return cached.count;
+  const count = countWrappedRows(row.message, columns);
+  rowCounts.set(row, { columns, count });
+  return count;
+}
+
+function rowHeight(row: LogRow, columns: number): number {
+  return Math.min(wrappedRows(row, columns), MAX_ENTRY_ROWS) * LOG_ROW_HEIGHT;
+}
+
+/** Index of the row covering vertical position `y` (offsets[i] is the top of row i). */
+function indexAtOffset(offsets: Float64Array, y: number): number {
+  let lo = 0;
+  let hi = offsets.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= y) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.max(0, Math.min(lo, offsets.length - 2));
+}
 
 const MESSAGE_CLASS: Record<string, string> = {
   V: 'text-text-muted',
@@ -53,6 +88,40 @@ export function LogList({ rows, selectedSeq, onSelect, showPid, empty, suppressJ
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
 
+  // How many characters fit in the message column. A hidden row with the
+  // real layout is measured, so this follows the window, the pid column and
+  // the font without repeating their sizes here.
+  const rulerRef = useRef<HTMLSpanElement>(null);
+  const [columns, setColumns] = useState(DEFAULT_COLUMNS);
+  useLayoutEffect(() => {
+    const cell = rulerRef.current;
+    const sample = cell?.firstElementChild;
+    if (!cell || !sample) return;
+    const measure = () => {
+      const charWidth = sample.getBoundingClientRect().width / RULER_TEXT.length;
+      const width = cell.getBoundingClientRect().width;
+      if (charWidth > 0 && width > 0) setColumns(Math.max(MIN_COLUMNS, Math.floor((width - 0.5) / charWidth)));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(cell);
+    measure();
+    let alive = true;
+    document.fonts?.ready.then(() => alive && measure());
+    return () => {
+      alive = false;
+      observer.disconnect();
+    };
+  }, [showPid]);
+
+  // Top of every row, plus the total height as the last element.
+  const offsets = useMemo(() => {
+    const result = new Float64Array(rows.length + 1);
+    for (let i = 0; i < rows.length; i++) result[i + 1] = result[i] + rowHeight(rows[i], columns);
+    return result;
+  }, [rows, columns]);
+  const offsetsRef = useRef(offsets);
+  offsetsRef.current = offsets;
+
   const setFollowing = useCallback((next: boolean) => {
     if (followingRef.current === next) return;
     followingRef.current = next;
@@ -66,11 +135,10 @@ export function LogList({ rows, selectedSeq, onSelect, showPid, empty, suppressJ
 
   const rememberAnchor = (el: HTMLDivElement) => {
     const current = rowsRef.current;
-    const top = Math.min(current.length - 1, Math.floor(el.scrollTop / LOG_ROW_HEIGHT));
-    if (top >= 0) {
-      memory.anchorSeq = current[top].seq;
-      memory.anchorOffset = el.scrollTop - top * LOG_ROW_HEIGHT;
-    }
+    if (current.length === 0) return;
+    const top = indexAtOffset(offsetsRef.current, el.scrollTop);
+    memory.anchorSeq = current[top].seq;
+    memory.anchorOffset = el.scrollTop - offsetsRef.current[top];
   };
 
   const handleScroll = () => {
@@ -103,15 +171,15 @@ export function LogList({ rows, selectedSeq, onSelect, showPid, empty, suppressJ
     const el = scrollRef.current;
     if (!el) return;
     if (followingRef.current) {
-      const bottom = Math.max(0, rows.length * LOG_ROW_HEIGHT - el.clientHeight);
+      const bottom = Math.max(0, offsets[rows.length] - el.clientHeight);
       if (Math.abs(el.scrollTop - bottom) > 1) el.scrollTop = bottom;
     } else if (memory.anchorSeq >= 0) {
       const index = firstIndexAfter(rows, memory.anchorSeq - 1);
-      const target = index * LOG_ROW_HEIGHT + memory.anchorOffset;
+      const target = offsets[Math.min(index, rows.length)] + memory.anchorOffset;
       if (Math.abs(el.scrollTop - target) > 1) el.scrollTop = target;
     }
     setScrollTop(el.scrollTop);
-  }, [rows, viewport]);
+  }, [rows, offsets, viewport]);
 
   const jumpToLatest = useCallback(() => {
     setFollowing(true);
@@ -131,11 +199,10 @@ export function LogList({ rows, selectedSeq, onSelect, showPid, empty, suppressJ
       const next = Math.min(rows.length - 1, Math.max(0, base + delta));
       onSelect(rows[next]);
       if (el) {
-        const top = next * LOG_ROW_HEIGHT;
+        const top = offsets[next];
+        const bottom = offsets[next + 1];
         if (top < el.scrollTop) el.scrollTop = top;
-        else if (top + LOG_ROW_HEIGHT > el.scrollTop + el.clientHeight) {
-          el.scrollTop = top + LOG_ROW_HEIGHT - el.clientHeight;
-        }
+        else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight;
       }
     } else if (event.key === 'End') {
       event.preventDefault();
@@ -150,8 +217,8 @@ export function LogList({ rows, selectedSeq, onSelect, showPid, empty, suppressJ
   };
 
   const total = rows.length;
-  const start = Math.max(0, Math.floor(scrollTop / LOG_ROW_HEIGHT) - OVERSCAN);
-  const end = Math.min(total, Math.ceil((scrollTop + viewport) / LOG_ROW_HEIGHT) + OVERSCAN);
+  const start = total === 0 ? 0 : Math.max(0, indexAtOffset(offsets, scrollTop) - OVERSCAN);
+  const end = total === 0 ? 0 : Math.min(total, indexAtOffset(offsets, scrollTop + viewport) + 1 + OVERSCAN);
   const visible = rows.slice(start, end);
   const newCount = following ? 0 : total - firstIndexAfter(rows, memory.seenSeq);
 
@@ -168,17 +235,27 @@ export function LogList({ rows, selectedSeq, onSelect, showPid, empty, suppressJ
         data-following={following}
         className="absolute inset-0 overflow-y-auto overflow-x-hidden outline-none"
       >
+        <div aria-hidden className="flex gap-3 px-3 font-mono text-xs h-0 overflow-hidden invisible">
+          <span className="w-[86px] flex-shrink-0" />
+          {showPid && <span className="w-[44px] flex-shrink-0" />}
+          <span className="w-3 flex-shrink-0" />
+          <span className="w-[160px] flex-shrink-0" />
+          <span ref={rulerRef} className="flex-1 min-w-0 overflow-hidden">
+            <span className="inline-block whitespace-pre">{RULER_TEXT}</span>
+          </span>
+        </div>
         {total === 0 ? (
           empty
         ) : (
-          <div style={{ height: total * LOG_ROW_HEIGHT, position: 'relative' }}>
-            <div style={{ transform: `translateY(${start * LOG_ROW_HEIGHT}px)` }}>
+          <div style={{ height: offsets[total], position: 'relative' }}>
+            <div style={{ transform: `translateY(${offsets[start]}px)` }}>
               {visible.map((row) => (
                 <LogRowView
                   key={row.seq}
                   row={row}
                   selected={row.seq === selectedSeq}
                   showPid={showPid}
+                  columns={columns}
                   onSelect={onSelect}
                 />
               ))}
@@ -211,28 +288,53 @@ interface LogRowViewProps {
   row: LogRow;
   selected: boolean;
   showPid: boolean;
+  columns: number;
   onSelect: (row: LogRow | null) => void;
 }
 
-const LogRowView = memo(function LogRowView({ row, selected, showPid, onSelect }: LogRowViewProps) {
+const LogRowView = memo(function LogRowView({ row, selected, showPid, columns, onSelect }: LogRowViewProps) {
+  const total = wrappedRows(row, columns);
+  const messageClass = `flex-1 min-w-0 ${MESSAGE_CLASS[row.level] ?? 'text-text-primary'}`;
+  let message: React.ReactNode;
+  if (total === 1) {
+    message = <span className={`${messageClass} ${LINE_CLASS}`}>{row.message.replaceAll('\t', '    ')}</span>;
+  } else {
+    const lines = wrapMessage(row.message, columns);
+    const shown = total > MAX_ENTRY_ROWS ? lines.slice(0, MAX_ENTRY_ROWS - 1) : lines;
+    message = (
+      <div className={messageClass}>
+        {shown.map((text, index) => (
+          <div key={index} className={LINE_CLASS}>
+            {text}
+          </div>
+        ))}
+        {total > MAX_ENTRY_ROWS && (
+          <div className="text-text-muted truncate font-sans">
+            {(total - shown.length).toLocaleString()} more lines. Click to see the whole message.
+          </div>
+        )}
+      </div>
+    );
+  }
   return (
     <div
       onClick={() => onSelect(selected ? null : row)}
       data-log-row
-      className={`flex items-center gap-3 px-3 font-mono text-xs cursor-default whitespace-nowrap ${
+      className={`flex items-start gap-3 px-3 font-mono text-xs cursor-default overflow-hidden ${
         selected ? 'bg-accent-muted' : 'hover:bg-surface-hover'
       }`}
-      style={{ height: LOG_ROW_HEIGHT }}
+      style={{ height: rowHeight(row, columns), lineHeight: `${LOG_ROW_HEIGHT}px` }}
     >
-      <span className="w-[86px] flex-shrink-0 text-text-muted">{shortTime(row.timestamp)}</span>
+      <span className="w-[86px] flex-shrink-0 text-text-muted whitespace-nowrap">{shortTime(row.timestamp)}</span>
       {showPid && <span className="w-[44px] flex-shrink-0 text-right text-text-muted">{row.pid ?? ''}</span>}
       <span className={`w-3 flex-shrink-0 text-center font-semibold log-${row.level}`}>{row.level}</span>
       <span className="w-[160px] flex-shrink-0 truncate text-text-secondary" title={row.tag}>
         {row.tag}
       </span>
-      <span className={`flex-1 min-w-0 truncate ${MESSAGE_CLASS[row.level] ?? 'text-text-primary'}`}>
-        {row.message}
-      </span>
+      {message}
     </div>
   );
 });
+
+/** One display row of a message: already wrapped to fit, indentation kept. */
+const LINE_CLASS = 'block overflow-hidden whitespace-pre';

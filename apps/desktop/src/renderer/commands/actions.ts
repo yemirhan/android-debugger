@@ -1,4 +1,4 @@
-import type { Device } from '@android-debugger/shared';
+import type { Device, InstalledApp } from '@android-debugger/shared';
 import { getEmulatorState } from '../lib/emulators';
 
 /**
@@ -48,9 +48,9 @@ export async function uninstallApp(deviceId: string, packageName: string): Promi
   await api().uninstallApp(deviceId, packageName);
 }
 
-export async function listDebuggableApps(deviceId: string): Promise<string[]> {
-  const packages = await api().getPackages(deviceId, true);
-  return [...packages].sort((a, b) => a.localeCompare(b));
+/** Every installed package: debug builds first, then user apps, then system ones. */
+export async function listApps(deviceId: string): Promise<InstalledApp[]> {
+  return api().listApps(deviceId);
 }
 
 /**

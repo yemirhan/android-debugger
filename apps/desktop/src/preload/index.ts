@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type { InstalledApp } from '@android-debugger/shared';
 import type {
   Device,
   MemoryInfo,
@@ -115,6 +116,7 @@ export interface ElectronAPI extends MonitorApi {
 
   // App management
   getPackages: (deviceId: string, debuggableOnly?: boolean) => Promise<string[]>;
+  listApps: (deviceId: string) => Promise<InstalledApp[]>;
   launchApp: (deviceId: string, packageName: string) => Promise<void>;
   killApp: (deviceId: string, packageName: string) => Promise<void>;
   clearAppData: (deviceId: string, packageName: string) => Promise<void>;
@@ -411,6 +413,7 @@ const electronAPI: ElectronAPI = {
   },
 
   // App management
+  listApps: (deviceId) => ipcRenderer.invoke('adb:list-apps', deviceId),
   getPackages: (deviceId, debuggableOnly) =>
     ipcRenderer.invoke('adb:get-packages', deviceId, debuggableOnly),
   launchApp: (deviceId, packageName) => ipcRenderer.invoke('adb:launch-app', deviceId, packageName),

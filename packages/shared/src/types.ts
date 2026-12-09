@@ -166,6 +166,15 @@ export interface CustomEvent {
 }
 
 // App Metadata types
+/** One row of the desktop app picker. */
+export interface InstalledApp {
+  packageName: string;
+  /** Debug build: files, heap dumps and method traces work only for these. */
+  debuggable: boolean;
+  /** Preinstalled package rather than one the user installed. */
+  system: boolean;
+}
+
 export interface AppMetadata {
   packageName: string;
   versionName: string;

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import type { Device } from '@android-debugger/shared';
+import type { Device, InstalledApp } from '@android-debugger/shared';
 
 interface PackageSelectorProps {
   device: Device;
@@ -76,7 +76,7 @@ function fuzzyMatch(pattern: string, str: string): { score: number; indices: num
 }
 
 export function PackageSelector({ device, value, onChange }: PackageSelectorProps) {
-  const [packages, setPackages] = useState<string[]>([]);
+  const [packages, setPackages] = useState<InstalledApp[]>([]);
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
@@ -95,7 +95,7 @@ export function PackageSelector({ device, value, onChange }: PackageSelectorProp
     const fetchPackages = async () => {
       setLoading(true);
       try {
-        const result = await window.electronAPI.getPackages(device.id, true);
+        const result = await window.electronAPI.listApps(device.id);
         if (!cancelled) setPackages(result);
       } catch (error) {
         console.error('Error fetching packages:', error);
@@ -127,15 +127,17 @@ export function PackageSelector({ device, value, onChange }: PackageSelectorProp
   // Fuzzy filter and sort packages
   const filteredPackages = useMemo(() => {
     if (!search) {
-      return packages.map(pkg => ({ pkg, score: 0, indices: [] as number[] }));
+      return packages.map(app => ({ app, pkg: app.packageName, score: 0, indices: [] as number[] }));
     }
 
-    const results: { pkg: string; score: number; indices: number[] }[] = [];
+    const results: { app: InstalledApp; pkg: string; score: number; indices: number[] }[] = [];
 
-    for (const pkg of packages) {
-      const match = fuzzyMatch(search, pkg);
+    for (const app of packages) {
+      const match = fuzzyMatch(search, app.packageName);
       if (match) {
-        results.push({ pkg, score: match.score, indices: match.indices });
+        // Nudge debug builds and user-installed apps above system packages on close scores.
+        const bonus = app.debuggable ? 6 : app.system ? 0 : 3;
+        results.push({ app, pkg: app.packageName, score: match.score + bonus, indices: match.indices });
       }
     }
 
@@ -313,7 +315,7 @@ export function PackageSelector({ device, value, onChange }: PackageSelectorProp
       {isOpen && (
         <div className="absolute top-full left-0 mt-1.5 w-full min-w-[340px] bg-surface-elevated border border-border rounded-lg shadow-xl shadow-black/40 z-50 max-h-72 overflow-hidden animate-pop-in">
           <div className="px-3 h-8 border-b border-border-muted flex items-center justify-between text-[11px] text-text-muted">
-            <span>Debuggable apps</span>
+            <span>Apps</span>
             <span className="flex items-center gap-1"><span className="kbd">↑↓</span><span className="kbd">↵</span></span>
           </div>
 
@@ -332,19 +334,18 @@ export function PackageSelector({ device, value, onChange }: PackageSelectorProp
                 'No app matches that name'
               ) : (
                 <>
-                  <p className="text-text-secondary">No debuggable apps on this device</p>
-                  <p className="text-xs mt-1">Install a debug build of your app, then reopen this list.</p>
+                  <p className="text-text-secondary">No apps found on this device</p>
                 </>
               )}
             </div>
           ) : (
             <ul ref={listRef} className="overflow-y-auto max-h-60 p-1">
-              {filteredPackages.slice(0, 50).map(({ pkg, indices }, index) => (
+              {filteredPackages.slice(0, 50).map(({ app, pkg, indices }, index) => (
                 <li key={pkg}>
                   <button
                     onClick={() => handleSelect(pkg)}
                     onMouseEnter={() => setHighlightedIndex(index)}
-                    className={`w-full px-2.5 py-1.5 rounded-md text-[13px] text-left transition-colors ${
+                    className={`w-full px-2.5 py-1.5 rounded-md text-[13px] text-left transition-colors flex items-center gap-2 ${
                       index === highlightedIndex
                         ? 'bg-accent-muted text-text-primary'
                         : pkg === value
@@ -352,7 +353,12 @@ export function PackageSelector({ device, value, onChange }: PackageSelectorProp
                         : 'text-text-secondary'
                     }`}
                   >
-                    {renderHighlightedText(pkg, indices)}
+                    <span className="min-w-0 flex-1 truncate">{renderHighlightedText(pkg, indices)}</span>
+                    {app.debuggable ? (
+                      <span className="shrink-0 text-[10px] text-emerald-400">Debug</span>
+                    ) : app.system ? (
+                      <span className="shrink-0 text-[10px] text-text-muted">System</span>
+                    ) : null}
                   </button>
                 </li>
               ))}

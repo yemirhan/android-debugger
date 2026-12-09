@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { EventEmitter } from 'events';
+import type { InstalledApp } from '@android-debugger/shared';
 import type {
   Device,
   MemoryInfo,
@@ -48,6 +49,8 @@ import { parseLogcatEpoch } from './monitor-protocol';
 import {
   Batcher,
   LineSplitter,
+  LogLineMerger,
+  stripAnsi,
   TailBuffer,
   buildHistoryArgs,
   buildSdkStreamArgs,
@@ -139,6 +142,8 @@ function assertPackageName(packageName: string): void {
 // block its caller forever, e.g. freezing a monitor's polling loop. execFile
 // kills the child when the timeout elapses and rejects the promise.
 const DEFAULT_ADB_TIMEOUT_MS = 30_000;
+/** How long the newest log line waits for further lines of the same message. */
+const LOG_MERGE_IDLE_MS = 40;
 // GC monitor: how often to look for the app when it isn't running, and how
 // often to check whether it restarted under a new PID.
 const GC_MONITOR_RETRY_MS = 3_000;
@@ -605,14 +610,29 @@ export class AdbService extends EventEmitter {
       });
       this.logStreamBatcher = batcher;
 
+      // Multi-line messages arrive as one logcat line each; they are joined
+      // back into one entry. The last entry is held until the stream pauses,
+      // in case more of it is still on the way.
+      const merger = new LogLineMerger();
+      let mergeTimer: ReturnType<typeof setTimeout> | null = null;
+      const flushMerger = () => {
+        if (mergeTimer) clearTimeout(mergeTimer);
+        mergeTimer = null;
+        const last = merger.flush();
+        if (last) batcher.push(last);
+      };
       const handleLines = (lines: string[]) => {
         for (const line of lines) {
           const entry = parseLogcatLine(line, `${sessionId}:${++lineId}`);
           // SDK transport chunks are internal; the SDK stream decodes them.
           if (!entry || entry.message.includes('SDKMSG:')) continue;
           received++;
-          batcher.push(entry);
+          entry.message = stripAnsi(entry.message);
+          const done = merger.push(entry);
+          if (done) batcher.push(done);
         }
+        if (mergeTimer) clearTimeout(mergeTimer);
+        mergeTimer = setTimeout(flushMerger, LOG_MERGE_IDLE_MS);
       };
 
       child.stdout?.on('data', (data: string) => {
@@ -625,12 +645,14 @@ export class AdbService extends EventEmitter {
       child.on('error', (error) => {
         if (this.logcatProcess !== child) return;
         this.logcatProcess = null;
+        flushMerger();
         batcher.dispose(true);
         status('error', { message: `Could not start adb logcat: ${error.message}` });
       });
       child.on('close', (code) => {
         if (this.logcatProcess !== child) return;
         handleLines(splitter.flush());
+        flushMerger();
         batcher.dispose(true);
         this.logcatProcess = null;
         const detail = stderr.trim().split('\n').pop();
@@ -676,6 +698,7 @@ export class AdbService extends EventEmitter {
         const child = spawn('adb', ['-s', deviceId, ...buildHistoryArgs(selector)]);
         child.stdout?.setEncoding('utf8');
         const splitter = new LineSplitter();
+        const merger = new LogLineMerger();
         let stderr = '';
         const timer = setTimeout(() => {
           child.kill();
@@ -686,7 +709,9 @@ export class AdbService extends EventEmitter {
             const entry = parseLogcatLine(line, `h${historyId}:${++lineId}`);
             if (!entry || entry.message.includes('SDKMSG:')) continue;
             if (beforeEpochMs && entry.epochMs && entry.epochMs >= beforeEpochMs) continue;
-            tail.push(entry);
+            entry.message = stripAnsi(entry.message);
+            const done = merger.push(entry);
+            if (done) tail.push(done);
           }
         };
         child.stdout?.on('data', (data: string) => handle(splitter.push(data)));
@@ -700,6 +725,8 @@ export class AdbService extends EventEmitter {
         child.on('close', (code) => {
           clearTimeout(timer);
           handle(splitter.flush());
+          const last = merger.flush();
+          if (last) tail.push(last);
           if (code && stderr.trim()) reject(new Error(stderr.trim().split('\n').pop()));
           else resolve();
         });
@@ -915,20 +942,51 @@ export class AdbService extends EventEmitter {
         return packages;
       }
 
-      const { stdout: packageDump } = await runAdb(deviceId, ['shell', 'dumpsys', 'package', 'packages']);
-      const debuggable = new Set<string>();
-      const starts = Array.from(packageDump.matchAll(/^\s*Package \[([^\]]+)]/gm));
-      for (let index = 0; index < starts.length; index++) {
-        const match = starts[index];
-        const blockEnd = starts[index + 1]?.index ?? packageDump.length;
-        const block = packageDump.slice(match.index, blockEnd);
-        if (/\bDEBUGGABLE\b/.test(block)) debuggable.add(match[1]);
-      }
+      const debuggable = await this.getDebuggablePackages(deviceId);
       return packages.filter((packageName) => debuggable.has(packageName));
     } catch (error) {
       console.error('Error getting packages:', error);
       return [];
     }
+  }
+
+  private async getDebuggablePackages(deviceId: string): Promise<Set<string>> {
+    const { stdout: packageDump } = await runAdb(deviceId, ['shell', 'dumpsys', 'package', 'packages']);
+    const debuggable = new Set<string>();
+    const starts = Array.from(packageDump.matchAll(/^\s*Package \[([^\]]+)]/gm));
+    for (let index = 0; index < starts.length; index++) {
+      const match = starts[index];
+      const blockEnd = starts[index + 1]?.index ?? packageDump.length;
+      const block = packageDump.slice(match.index, blockEnd);
+      if (/\bDEBUGGABLE\b/.test(block)) debuggable.add(match[1]);
+    }
+    return debuggable;
+  }
+
+  /**
+   * Every installed package, ordered for a picker: debuggable builds first,
+   * then other user-installed apps, then system packages.
+   */
+  async listApps(deviceId: string): Promise<InstalledApp[]> {
+    const parse = (stdout: string) =>
+      stdout
+        .split('\n')
+        .map((line) => line.replace('package:', '').trim())
+        .filter(Boolean);
+    const [all, thirdParty, debuggable] = await Promise.all([
+      runAdb(deviceId, ['shell', 'pm', 'list', 'packages']).then((r) => parse(r.stdout)),
+      runAdb(deviceId, ['shell', 'pm', 'list', 'packages', '-3']).then((r) => new Set(parse(r.stdout))),
+      // The flag is only a hint for the picker, so a failed dump must not hide the list.
+      this.getDebuggablePackages(deviceId).catch(() => new Set<string>()),
+    ]);
+    const rank = (app: InstalledApp) => (app.debuggable ? 0 : app.system ? 2 : 1);
+    return all
+      .map((packageName) => ({
+        packageName,
+        debuggable: debuggable.has(packageName),
+        system: !thirdParty.has(packageName),
+      }))
+      .sort((a, b) => rank(a) - rank(b) || a.packageName.localeCompare(b.packageName));
   }
 
   async launchApp(deviceId: string, packageName: string): Promise<void> {

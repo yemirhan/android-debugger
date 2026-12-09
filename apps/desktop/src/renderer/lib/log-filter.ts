@@ -146,11 +146,13 @@ export function topTags(rows: readonly LogRow[], limit = 12, window = 5000): Arr
     .map(([tag, count]) => ({ tag, count }));
 }
 
-/** One line in logcat `threadtime` style, for export and "copy line". */
+/** One entry in logcat `threadtime` style, for export and "copy line". */
 export function formatLogLine(row: LogLine): string {
   const pid = row.pid !== undefined ? String(row.pid).padStart(5) : '    -';
   const tid = row.tid !== undefined ? String(row.tid).padStart(5) : '    -';
-  return `${row.timestamp} ${pid} ${tid} ${row.level} ${row.tag}: ${row.message}`;
+  const header = `${row.timestamp} ${pid} ${tid} ${row.level} ${row.tag}: `;
+  // A multi-line entry is written the way logcat printed it: the header on every line.
+  return row.message.includes('\n') ? row.message.split('\n').map((text) => header + text).join('\n') : header + row.message;
 }
 
 /** "11:20:17.453" from "2026-09-29 11:20:17.453" or "09-29 11:20:17.453". */

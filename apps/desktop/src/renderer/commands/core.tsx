@@ -171,21 +171,21 @@ const appCommands: Command[] = [
     id: 'app.choose',
     kind: 'choices',
     title: 'Choose app',
-    keywords: ['select', 'package', 'debuggable', 'target', 'switch app'],
+    keywords: ['select', 'package', 'debuggable', 'release', 'target', 'switch app'],
     group: 'app',
     icon: <icons.PackageIcon />,
-    placeholder: 'Search debuggable apps…',
-    emptyText: 'No debuggable apps on this device. Install a debug build to inspect it.',
+    placeholder: 'Search apps…',
+    emptyText: 'No apps found on this device.',
     when: needsDevice,
     subtitle: (ctx) => ctx.packageName || undefined,
     load: async (ctx) => {
-      const packages = await actions.listDebuggableApps(ctx.device!.id);
-      return packages.map(
-        (pkg): CommandChoice => ({
+      const apps = await actions.listApps(ctx.device!.id);
+      return apps.map(
+        ({ packageName: pkg, debuggable, system }): CommandChoice => ({
           id: pkg,
           title: pkg,
           icon: <icons.PackageIcon />,
-          badge: pkg === ctx.packageName ? 'Current' : undefined,
+          badge: pkg === ctx.packageName ? 'Current' : debuggable ? 'Debug' : system ? 'System' : undefined,
           run: (context) => context.selectPackage(pkg),
         })
       );

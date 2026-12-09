@@ -194,6 +194,59 @@ export function parseLogcatLine(rawLine: string, id: string): LogLine | null {
   return null;
 }
 
+// ESC, or its escaped spelling when a logger's output was itself stringified
+// (console.log of an array prints "\u001b[36m" literally), then a CSI sequence.
+const ANSI_RE = /(?:\x1b|\\u001b|\\x1b)\[[0-9;?]*[A-Za-z]/gi;
+
+/** Removes terminal colour codes, which logcat viewers cannot render. */
+export function stripAnsi(text: string): string {
+  if (!text.includes('\x1b') && !text.includes('\\u001b') && !text.includes('\\x1b') && !text.includes('\\u001B')) return text;
+  return text.replace(ANSI_RE, '');
+}
+
+/** A longer run of identical headers is split, so one entry cannot grow without bound. */
+export const MAX_MERGED_LOG_LINES = 400;
+
+/**
+ * logcat prints a multi-line message as one line per row, each repeating the
+ * same header. This joins consecutive lines with an identical header (time,
+ * pid, tid, level, tag) back into one entry whose message contains newlines.
+ *
+ * push() returns the previous entry once a line with a different header
+ * arrives; call flush() when the stream goes idle or ends.
+ */
+export class LogLineMerger {
+  private pending: LogLine | null = null;
+  private count = 0;
+
+  push(line: LogLine): LogLine | null {
+    const prev = this.pending;
+    if (
+      prev &&
+      this.count < MAX_MERGED_LOG_LINES &&
+      prev.timestamp === line.timestamp &&
+      prev.pid === line.pid &&
+      prev.tid === line.tid &&
+      prev.level === line.level &&
+      prev.tag === line.tag
+    ) {
+      prev.message += `\n${line.message}`;
+      this.count++;
+      return null;
+    }
+    this.pending = line;
+    this.count = 1;
+    return prev;
+  }
+
+  flush(): LogLine | null {
+    const prev = this.pending;
+    this.pending = null;
+    this.count = 0;
+    return prev;
+  }
+}
+
 /** Splits a UTF-8 text stream into complete lines, holding back a partial tail. */
 export class LineSplitter {
   private tail = '';
